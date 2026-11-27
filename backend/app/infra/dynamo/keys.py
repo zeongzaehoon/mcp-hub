@@ -40,6 +40,8 @@ Entity = (Company | User | McpServer | TenantBinding | ServerAccess | ApiKey | I
           | TeamMembership | AccessPolicy)
 
 KEY_ATTRS = {"PK", "SK", "gsi1pk", "gsi1sk", "gsi2pk", "gsi2sk", "entity_type"}
+# outbox rows copy their target's entity_type (services/outbox.py) but are not entities
+OUTBOX_PK = "OUTBOX"
 
 
 def company_pk(cid: str) -> str:

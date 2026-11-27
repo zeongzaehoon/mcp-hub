@@ -26,6 +26,7 @@ frontend/e2e-results/
 # agent/editor state and local work logs: not part of the project
 .claude/
 .codex/
+.omc/
 .mcp.json
 AGENTS.md
 LOOP.md

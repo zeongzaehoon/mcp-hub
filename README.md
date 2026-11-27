@@ -46,6 +46,8 @@ make up
 | `make e2e` | 일회용 격리 스택에서 MCP E2E 실행 후 폐기 |
 | `make e2e-ui` | 일회용 격리 스택에서 Playwright 관리 콘솔 E2E 실행 후 폐기 |
 | `make lint` | 린트 검사 |
+| `make lan-up` | 사내 Wi-Fi 공개 모드 기동(시크릿 생성 + `http://<Mac 이름>.local:19000`), [사내망 모드](docs/LAN.md) |
+| `make lan-status` | 직원용 주소와 LAN 도달 여부 확인 |
 
 ## 디렉터리 안내
 
@@ -74,4 +76,5 @@ make up
 - [docs/PROJECT.md](docs/PROJECT.md) — 결정 사항·로드맵.
 - [docs/DEPLOY.md](docs/DEPLOY.md) — ECS 운영.
 - [docs/CLIENTS.md](docs/CLIENTS.md) — 클라이언트 연결.
+- [docs/LAN.md](docs/LAN.md) — 사내망(같은 Wi-Fi) 공개 모드: 운영자 기동·직원 연결.
 - [CLAUDE.md](CLAUDE.md) — 작업 규칙·불변식.

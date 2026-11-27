@@ -16,9 +16,9 @@ import re
 from dataclasses import dataclass, replace
 
 import orjson
-import redis.asyncio as aioredis
 from pydantic import ValidationError
 
+from mcpcluster_common import redis_conn
 from mcpcluster_common.context import TenantContext
 from mcpcluster_common.model import AccessRec, ApiKeyRec, BindingRec, CompanyRec, ServerRec, UserRec
 from mcpcluster_common.settings import CommonSettings
@@ -49,7 +49,7 @@ def _load(model, raw):
 class Resolver:
     def __init__(self, settings: CommonSettings):
         self.s = settings
-        self.r = aioredis.from_url(settings.redis_url, db=settings.redis_db_auth, decode_responses=True)
+        self.r = redis_conn.connect(settings.redis_url, settings.redis_db_auth)
 
     async def close(self) -> None:
         await self.r.aclose()

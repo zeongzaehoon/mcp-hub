@@ -1,0 +1,36 @@
+# LAN overlay: the dev stack served to colleagues on the same network. `make lan-up` layers this on docker-compose.yml
+# after scripts/lan-init.sh has put random values into env/secrets/ (the tracked env/*.env dev secrets are public).
+#
+# Still only the nginx `gateway` (19000) is published; everything else keeps its loopback-only port. Clients reach
+#   http://<this-mac>.local:19000/mcp   with `Authorization: Bearer mcpk_…` (docs/LAN.md)
+# OAuth/SSO connectors stay local-only: an OAuth issuer must be https unless it is loopback, so GATEWAY_PUBLIC_URL
+# remains http://localhost:19000 and LAN clients use API-key headers.
+
+x-restart: &restart
+  restart: unless-stopped
+
+services:
+  # The console as the static build (Dockerfile.frontend `serve`, what ECS runs) instead of the Vite dev server: the dev
+  # server would hand the whole frontend/ tree (config, e2e fixtures) and its HMR endpoint to the office network.
+  # The bundle calls the API on its own origin (VITE_API_BASE build arg empty), so any host name works.
+  frontend:
+    <<: *restart
+    build:
+      target: serve
+    volumes: !reset []
+
+  gateway:
+    <<: *restart
+    environment:
+      MCP_UPSTREAM_FRONTEND: frontend:80
+
+  redis: *restart
+  backend: *restart
+  pg-sample: *restart
+  clickhouse: *restart
+  mongo: *restart
+  mcp-gateway: *restart
+  mcp-postgres: *restart
+  mcp-clickhouse: *restart
+  mcp-mongo: *restart
+  mcp-hacker: *restart

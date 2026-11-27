@@ -1,4 +1,4 @@
-.PHONY: up down logs ps test test-backend test-mcp e2e e2e-ui lint rust-parity
+.PHONY: up down logs ps test test-backend test-mcp e2e e2e-ui lint rust-parity lan-init lan-up lan-status lan-smoke
 
 # Everything docker lives in deploy/docker; run through these targets from the repo root.
 COMPOSE := docker compose -f deploy/docker/docker-compose.yml
@@ -13,6 +13,30 @@ up:            ## build & start the whole stack (env: tracked env/*.env + option
 
 down:
 	$(COMPOSE) down -v
+
+# LAN mode: colleagues on the same network use the stack through this Mac (docs/LAN.md)
+LAN_COMPOSE := $(COMPOSE) -f deploy/docker/docker-compose.lan.yml
+LAN_NAME := $(shell scutil --get LocalHostName 2>/dev/null || hostname -s).local
+
+lan-init:      ## random secrets into env/secrets/ (the tracked dev secrets are public); keeps existing values
+	scripts/lan-init.sh
+
+lan-up: lan-init   ## like `up`, reachable as http://<this-mac>.local:19000, restarts with Docker
+	$(LAN_COMPOSE) up -d --build
+	@$(MAKE) --no-print-directory lan-status
+
+lan-smoke:     ## end-to-end check over the LAN address: dev password rejected, closed ports, a member key calling MCP
+	cd mcp-gateway && uv run python ../scripts/lan_smoke.py
+
+lan-status:    ## URLs colleagues use + reachability over this Mac's LAN name and IP
+	@ip=$$(ipconfig getifaddr en0 2>/dev/null || ipconfig getifaddr en1 2>/dev/null); \
+	echo "console : http://$(LAN_NAME):19000   (IP: http://$$ip:19000)"; \
+	echo "MCP     : http://$(LAN_NAME):19000/mcp  + header Authorization: Bearer mcpk_..."; \
+	for u in http://$(LAN_NAME):19000/healthz http://$$ip:19000/healthz; do \
+	  printf '%-45s ' "$$u"; curl -s -m 5 --retry 15 --retry-all-errors --retry-delay 2 -o /dev/null -w '%{http_code}\n' "$$u" || echo unreachable; done
+	@code=$$(curl -s -m 5 -o /dev/null -w '%{http_code}' -H 'content-type: application/json' \
+	  -d '{"email":"master@example.com","password":"master-dev-password-123"}' http://localhost:19000/api/v1/auth/login); \
+	[ "$$code" = 401 ] || echo "WARNING: the public dev master password is not rejected (HTTP $$code) - change it in the console"
 
 ps:
 	$(COMPOSE) ps

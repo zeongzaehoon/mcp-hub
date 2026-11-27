@@ -28,7 +28,6 @@ from urllib.parse import urlencode, urlsplit
 
 import httpx
 import orjson
-import redis.asyncio as aioredis
 from mcp.server.auth.provider import (
     AccessToken,
     AuthorizationCode,
@@ -45,6 +44,7 @@ from starlette.responses import HTMLResponse, RedirectResponse, Response
 from starlette.routing import Route
 
 from fastmcp.server.auth.auth import ClientRegistrationOptions, OAuthProvider, RevocationOptions
+from mcpcluster_common import redis_conn
 from mcpcluster_common.secrets import fernet
 from mcpcluster_common.settings import CommonSettings
 
@@ -111,7 +111,7 @@ class ApiKeyConsentProvider(OAuthProvider):
         )
         self.s = settings
         self._key_is_active = key_is_active  # async (raw_key) -> bool: key, company and user active
-        self.r = aioredis.from_url(settings.redis_url, db=int(os.environ.get("REDIS_DB_OAUTH", "4")), decode_responses=True)
+        self.r = redis_conn.connect(settings.redis_url, int(os.environ.get("REDIS_DB_OAUTH", "4")))
         self._resource = str(self._get_resource_url("/mcp") or "").rstrip("/")
         self.sso = sso
 

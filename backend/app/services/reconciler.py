@@ -6,14 +6,18 @@ import asyncio
 import logging
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from uuid import uuid4
 
 from app.domain.models import Company, ServerAccess
+from app.infra.dynamo.keys import entity_keys
 from app.infra.dynamo.repository import Repository
 from app.infra.redis.projection import access_index_key, branding_key, dumps, project
 from app.infra.redis.sync import RedisSync
 
 log = logging.getLogger(__name__)
 PREFIXES = ("company:", "user:", "server:", "binding:", "access:", "accessidx:", "branding:", "apikey:", "idp:")
+REBUILD_KEY = "meta:rebuild"  # this run's token; gone if Redis was flushed while we were writing
+_MARK_EPOCH = "if redis.call('GET', KEYS[1]) == ARGV[1] then redis.call('SET', KEYS[2], ARGV[2]) return 1 end return 0"
 
 
 @dataclass
@@ -32,6 +36,8 @@ class Reconciler:
     async def run_once(self) -> ReconcileReport:
         rep = ReconcileReport()
         expected: set[str] = set()
+        token = uuid4().hex
+        await self.sync.r.set(REBUILD_KEY, token)
         async for e in self.repo.scan_entities():
             proj = project(e)
             if proj is None:  # backend-only entity: no Redis counterpart to check
@@ -50,10 +56,14 @@ class Reconciler:
                     if await self.sync.write(e):
                         rep.repaired += 1
                     elif not await self.sync.is_in_sync(e):
-                        # redis has a *newer* version than DB — impossible unless someone wrote Redis
-                        # directly; force DB truth.
-                        k, v = proj
-                        await self.sync.r.set(k, dumps(v))
+                        # Redis is newer than our snapshot: usually a change (e.g. a revocation) committed after the
+                        # eventually consistent scan read it. Never push the snapshot over it; force only fresh DB truth.
+                        fresh = await self.repo.get(*(entity_keys(e)[a] for a in ("PK", "SK")))
+                        if fresh is None:
+                            await self.sync.delete(key)
+                        elif not await self.sync.write(fresh) and not await self.sync.is_in_sync(fresh):
+                            k, v = project(fresh)
+                            await self.sync.r.set(k, dumps(v))  # Redis ahead of the DB itself: written directly
                         rep.repaired += 1
             except Exception as ex:  # noqa: BLE001
                 rep.errors.append(f"{key}: {ex}")
@@ -61,7 +71,10 @@ class Reconciler:
             if key.startswith(PREFIXES) and key not in expected:
                 await self.sync.delete(key)
                 rep.removed_stray += 1
-        await self.sync.r.set("meta:epoch", datetime.now(UTC).isoformat())  # projections are complete again
+        # projections are complete again — unless Redis was flushed (restart) mid-run: then what we wrote is partial and
+        # the outbox loop's heal rebuilds again. One atomic compare-and-set: a flush between GET and SET would mark it.
+        if not await self.sync.r.eval(_MARK_EPOCH, 2, REBUILD_KEY, "meta:epoch", token, datetime.now(UTC).isoformat()):
+            log.warning("reconcile: redis was flushed during the run; projection left unmarked")
         log.info("reconcile: %s", rep)
         return rep
 

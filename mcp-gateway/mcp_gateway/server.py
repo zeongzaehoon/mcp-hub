@@ -22,7 +22,6 @@ from dataclasses import dataclass
 from typing import Any
 
 import orjson
-import redis.asyncio as aioredis
 from fastmcp import Client, FastMCP
 from fastmcp.client.transports import StreamableHttpTransport
 from fastmcp.server.dependencies import get_http_headers
@@ -31,7 +30,7 @@ from fastmcp.server.providers import Provider
 from fastmcp.server.providers.proxy import ProxyTool
 from fastmcp.tools import Tool
 
-from mcpcluster_common import metrics
+from mcpcluster_common import metrics, redis_conn
 from mcpcluster_common.authz import Resolver, _load
 from mcpcluster_common.middleware import extract_api_key, unauthorized
 from mcpcluster_common.model import AccessRec, ApiKeyRec, BindingRec, CompanyRec, ServerRec, UserRec
@@ -98,7 +97,7 @@ class Discovery:
     def __init__(self, settings: CommonSettings, upstreams: dict[str, str]):
         self.s = settings
         self.upstreams = upstreams
-        self.r = aioredis.from_url(settings.redis_url, db=settings.redis_db_auth, decode_responses=True)
+        self.r = redis_conn.connect(settings.redis_url, settings.redis_db_auth)
 
     async def key(self, raw: str | None) -> tuple[ApiKeyRec | None, str]:
         if not raw:

@@ -1,8 +1,8 @@
 import logging
 
 import orjson
-import redis.asyncio as aioredis
 
+from mcpcluster_common import redis_conn
 from mcpcluster_common.model import AccessEvent
 from mcpcluster_common.settings import CommonSettings
 
@@ -12,7 +12,7 @@ log = logging.getLogger(__name__)
 class AccessLogPublisher:
     def __init__(self, settings: CommonSettings):
         self.s = settings
-        self.r = aioredis.from_url(settings.redis_url, db=settings.redis_db_logs, decode_responses=True)
+        self.r = redis_conn.connect(settings.redis_url, settings.redis_db_logs)
 
     async def close(self) -> None:
         await self.r.aclose()

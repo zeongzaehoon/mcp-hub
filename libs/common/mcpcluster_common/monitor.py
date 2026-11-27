@@ -17,11 +17,10 @@ from typing import Any, Literal
 from uuid import uuid4
 
 import orjson
-import redis.asyncio as aioredis
 from botocore.exceptions import ClientError
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from mcpcluster_common import layout, metrics, notifiers
+from mcpcluster_common import layout, metrics, notifiers, redis_conn
 from mcpcluster_common.authz import Resolver
 from mcpcluster_common.context import TenantContext, reset_tenant, set_tenant
 from mcpcluster_common.logs import AccessLogPublisher
@@ -171,7 +170,7 @@ class Monitors:
         self.resolver = resolver
         self.store = MonitorStore(settings, storage)
         self.run_compute = runner
-        self._logs = aioredis.from_url(settings.redis_url, db=settings.redis_db_logs, decode_responses=True)
+        self._logs = redis_conn.connect(settings.redis_url, settings.redis_db_logs)
         self.access_log = AccessLogPublisher(settings)  # scheduled runs appear in the console access log
         self.limiter = RateLimiter(settings)  # and count against the creating key's rate limit
         self._task: asyncio.Task | None = None

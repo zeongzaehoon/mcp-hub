@@ -7,12 +7,11 @@ from datetime import UTC, datetime
 from typing import Any
 from uuid import uuid4
 
-from app.infra.dynamo.keys import Entity, entity_keys
+from app.infra.dynamo.keys import OUTBOX_PK, Entity, entity_keys
 from app.infra.dynamo.repository import Repository
 from app.infra.redis.sync import RedisSync
 
 log = logging.getLogger(__name__)
-OUTBOX_PK = "OUTBOX"
 EPOCH_KEY = "meta:epoch"  # present while Redis holds a full projection; vanishes on flush/restart
 
 
@@ -47,8 +46,9 @@ class Outbox:
             return False
         log.warning("redis projection epoch missing — rebuilding all projections from DynamoDB")
         if self._reconcile is not None:
-            await self._reconcile()
-        await self.mark_epoch()
+            await self._reconcile()  # marks the epoch itself, and only if Redis was not flushed again meanwhile
+        else:
+            await self.mark_epoch()
         return True
 
     def op_for(self, e: Entity) -> tuple[dict, dict[str, Any]]:
@@ -84,6 +84,7 @@ class Outbox:
     async def run_forever(self, interval: float) -> None:
         while True:
             try:
+                await self.heal_if_flushed()
                 await self.drain()
             except Exception:
                 log.exception("outbox loop error")

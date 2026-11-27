@@ -17,7 +17,7 @@ from botocore.exceptions import ClientError
 from app.core.config import get_settings
 from app.core.errors import Conflict
 from app.infra.dynamo.client import DynamoClientFactory
-from app.infra.dynamo.keys import Entity, entity_keys, from_item, to_item
+from app.infra.dynamo.keys import OUTBOX_PK, Entity, entity_keys, from_item, to_item
 
 _ser = TypeSerializer()
 _de = TypeDeserializer()
@@ -197,7 +197,7 @@ class Repository:
                 r = await c.scan(**params)
                 for i in r.get("Items", []):
                     d = deserialize(i)
-                    if "entity_type" in d:
+                    if "entity_type" in d and d["PK"] != OUTBOX_PK:
                         yield from_item(d)
                 lek = r.get("LastEvaluatedKey")
                 if not lek:

@@ -8,8 +8,8 @@ import logging
 import time
 from dataclasses import dataclass
 
-import redis.asyncio as aioredis
 
+from mcpcluster_common import redis_conn
 from mcpcluster_common.settings import CommonSettings
 
 log = logging.getLogger(__name__)
@@ -33,7 +33,7 @@ class RateDecision:
 class RateLimiter:
     def __init__(self, settings: CommonSettings):
         self.s = settings
-        self.r = aioredis.from_url(settings.redis_url, db=settings.redis_db_hot, decode_responses=True)
+        self.r = redis_conn.connect(settings.redis_url, settings.redis_db_hot)
         self._script = self.r.register_script(_INCR_WINDOW)
 
     async def close(self) -> None:

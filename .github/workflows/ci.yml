@@ -34,6 +34,9 @@ jobs:
         run: make test
       - name: End-to-end (MCP servers + gateway)
         run: make e2e
+        env:
+          # Linux host-gateway is the bridge address: the Inspector container cannot reach a loopback-only port
+          E2E_GATEWAY_BIND: 0.0.0.0
       - name: Browser e2e (admin console)
         run: make e2e-ui
       - name: Rust ↔ Python parity

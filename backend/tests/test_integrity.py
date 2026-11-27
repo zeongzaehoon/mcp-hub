@@ -400,6 +400,61 @@ async def test_redis_flush_is_self_healed(client, master, world, container):
     assert await container.outbox.heal_if_flushed() is False  # marker restored: no rebuild on the next tick
 
 
+async def test_rebuild_ignores_pending_outbox_rows(client, master, world, container):
+    """An outbox row left over by a crash/shutdown carries its target's entity_type: a full rebuild (cold start with an
+    empty Redis) must skip it rather than read it as that entity, or the backend cannot start until it is drained."""
+    w = world
+    op, _item = container.outbox.op_for(await container.companies.get(w["cid"]))
+    await container.repo.transact([op])  # committed, never synced
+    assert [e async for e in container.repo.scan_entities(entity_type="COMPANY") if e.company_id == w["cid"]]
+    await container.pools.auth.flushdb()
+    assert await container.outbox.heal_if_flushed() is True
+    assert (await _redis(container, company_key(w["cid"])))["status"] == "active"
+    assert await container.outbox.drain() >= 1  # the row is still delivered by the worker
+
+
+async def test_outbox_loop_heals_a_flush_without_waiting_for_the_reconciler(client, master, world, container):
+    """Redis restarting under a running backend: the outbox loop (seconds), not the periodic reconciler (minutes),
+    must rebuild — until then every MCP request is denied."""
+    w = world
+    await issue_key(client, master, w)
+    await container.pools.auth.flushdb()
+    task = asyncio.create_task(container.outbox.run_forever(0.05))
+    try:
+        for _ in range(100):
+            if await container.pools.auth.exists("meta:epoch"):
+                break
+            await asyncio.sleep(0.05)
+    finally:
+        task.cancel()
+    assert (await _redis(container, company_key(w["cid"])))["status"] == "active"
+
+
+async def test_flush_during_rebuild_is_not_marked_complete(client, master, world, container, monkeypatch):
+    """Redis restarts while a rebuild is writing: what is left is partial, so the epoch must stay unset (the next heal
+    rebuilds again) instead of declaring an almost empty projection complete."""
+    w = world
+    await issue_key(client, master, w)
+    await container.pools.auth.flushdb()
+    real = container.sync.is_in_sync
+    flushed = False
+
+    async def flush_once(e):
+        nonlocal flushed
+        if not flushed:
+            flushed = True
+            await container.pools.auth.flushdb()
+        return await real(e)
+
+    monkeypatch.setattr(container.sync, "is_in_sync", flush_once)
+    assert await container.outbox.heal_if_flushed() is True
+    assert not await container.pools.auth.exists("meta:epoch")
+    monkeypatch.setattr(container.sync, "is_in_sync", real)
+    assert await container.outbox.heal_if_flushed() is True
+    assert await container.pools.auth.exists("meta:epoch")
+    assert (await _redis(container, company_key(w["cid"])))["status"] == "active"
+
+
 async def test_key_scope_change_reproves_access(client, master, world, container):
     w = world
     issued = (await issue_key(client, master, w)).json()
@@ -551,3 +606,31 @@ async def test_company_branding_roundtrip_and_projection(client, master, world, 
     assert await container.pools.auth.exists(f"branding:{w['cid']}")  # reconciler rebuilds it
     assert (await client.delete(path, headers=w["admin_hdr"])).status_code == 200
     assert not await container.pools.auth.exists(f"branding:{w['cid']}")
+
+
+async def test_redis_pools_survive_dropped_connections(container):
+    """A Redis restart drops every pooled connection: the next request must reconnect instead of failing with a 500."""
+    r = container.pools.auth
+    await r.ping()
+    killer = container.pools.hot
+    assert await killer.client_kill_filter(_type="normal", skipme=True) >= 1
+    assert await r.ping()
+    assert await killer.ping()
+
+
+async def test_reconcile_never_revives_a_revocation_it_scanned_too_early(client, master, world, container, monkeypatch):
+    """The scan is eventually consistent and runs for a while: a key suspended after it was scanned is newer in Redis
+    than the snapshot. The reconciler must not push the stale `active` snapshot over it (deny must win)."""
+    w = world
+    kid = (await issue_key(client, master, w)).json()["key"]["key_id"]
+    stale = await container.apikeys.get(w["cid"], kid)
+    assert (await client.patch(f"/api/v1/companies/{w['cid']}/api-keys/{kid}", json={"status": "suspended"}, headers=master)).status_code == 200
+    real_scan = container.repo.scan_entities
+
+    async def scan_with_stale_snapshot(**kw):
+        async for e in real_scan(**kw):
+            yield stale if getattr(e, "key_id", None) == kid and type(e) is type(stale) else e
+
+    monkeypatch.setattr(container.repo, "scan_entities", scan_with_stale_snapshot)
+    await container.reconciler.run_once()
+    assert (await _redis(container, apikey_key(stale.key_hash)))["status"] == "suspended"
