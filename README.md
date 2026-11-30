@@ -48,6 +48,7 @@ make up
 | `make lint` | 린트 검사 |
 | `make lan-up` | 사내 Wi-Fi 공개 모드 기동(시크릿 생성 + `http://<Mac 이름>.local:19000`), [사내망 모드](docs/LAN.md) |
 | `make lan-status` | 직원용 주소와 LAN 도달 여부 확인 |
+| `make sync-up` / `sync-status` / `sync-now` | 운영 PostgreSQL·ClickHouse를 로컬 DB로 4시간마다 동기화, [운영 DB 로컬 동기화](docs/PRD_SYNC.md) |
 
 ## 디렉터리 안내
 
@@ -77,4 +78,5 @@ make up
 - [docs/DEPLOY.md](docs/DEPLOY.md) — ECS 운영.
 - [docs/CLIENTS.md](docs/CLIENTS.md) — 클라이언트 연결.
 - [docs/LAN.md](docs/LAN.md) — 사내망(같은 Wi-Fi) 공개 모드: 운영자 기동·직원 연결.
+- [docs/PRD_SYNC.md](docs/PRD_SYNC.md) — 운영 DB → 로컬 동기화(prd-sync): 설정·운영 DB 부하 방지·한계.
 - [CLAUDE.md](CLAUDE.md) — 작업 규칙·불변식.

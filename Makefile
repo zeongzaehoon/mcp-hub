@@ -1,4 +1,5 @@
-.PHONY: up down logs ps test test-backend test-mcp e2e e2e-ui lint rust-parity lan-init lan-up lan-status lan-smoke
+.PHONY: up down logs ps test test-backend test-mcp test-sync e2e e2e-ui lint rust-parity lan-init lan-up lan-status lan-smoke \
+        sync-init sync-up sync-down sync-now sync-status sync-logs sync-rebuild
 
 # Everything docker lives in deploy/docker; run through these targets from the repo root.
 COMPOSE := docker compose -f deploy/docker/docker-compose.yml
@@ -38,16 +39,44 @@ lan-status:    ## URLs colleagues use + reachability over this Mac's LAN name an
 	  -d '{"email":"master@example.com","password":"master-dev-password-123"}' http://localhost:19000/api/v1/auth/login); \
 	[ "$$code" = 401 ] || echo "WARNING: the public dev master password is not rejected (HTTP $$code) - change it in the console"
 
+# prd-sync: production PostgreSQL / ClickHouse copied to local databases every 4h (docs/PRD_SYNC.md)
+SYNC_COMPOSE := $(COMPOSE) -f deploy/docker/docker-compose.sync.yml
+
+sync-init:     ## generated password for the local copies + their volumes; keeps existing ones
+	scripts/sync-init.sh
+
+sync-up: sync-init   ## start the local copies and the worker (sources: env/secrets/prd-sync.env)
+	$(SYNC_COMPOSE) up -d --build pg-replica ch-replica prd-sync
+
+sync-down:     ## stop the worker and the copies; the copied data stays
+	$(SYNC_COMPOSE) stop prd-sync pg-replica ch-replica
+
+sync-now:      ## run now instead of waiting for the next interval
+	$(SYNC_COMPOSE) kill -s SIGUSR1 prd-sync
+
+sync-status:   ## per table: mode, completeness, last success; next run
+	@$(SYNC_COMPOSE) exec -T prd-sync python -m prd_sync.status
+
+sync-logs:
+	$(SYNC_COMPOSE) logs -f --tail 100 prd-sync
+
+sync-rebuild:  ## T=schema.table [E=pg|ch]: drop one local copy so the next run reloads it (for `blocked` tables)
+	@test -n "$(T)" || { echo "usage: make sync-rebuild T=schema.table [E=pg|ch]"; exit 2; }
+	$(SYNC_COMPOSE) exec -T prd-sync python -m prd_sync.rebuild "$(T)" $(E)
+
 ps:
 	$(COMPOSE) ps
 
 logs:
 	$(COMPOSE) logs -f --tail 100 gateway backend mcp-gateway mcp-postgres mcp-clickhouse mcp-mongo mcp-hacker
 
-test: test-backend test-mcp   ## unit + integration (needs aws-local dynamodb + `make up` redis)
+test: test-backend test-mcp test-sync   ## unit + integration (needs aws-local dynamodb + `make up` redis)
 
 test-backend:
 	cd backend && uv run pytest -q -p no:warnings
+
+test-sync:     ## prd-sync against the sample datasources (pg-sample, clickhouse); never the local copies
+	cd prd-sync && uv run pytest -q -p no:warnings
 
 MCP_SERVERS := mcp-postgres mcp-clickhouse mcp-mongo mcp-hacker mcp-gateway
 
@@ -65,3 +94,4 @@ rust-parity:   ## prove the Rust wheel matches the Python fallback (inside the i
 
 lint:
 	cd backend && uv run ruff check app tests
+	cd prd-sync && uv run ruff check prd_sync tests
