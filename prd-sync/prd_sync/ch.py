@@ -17,7 +17,7 @@ import json
 import logging
 import re
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from urllib.parse import unquote, urlsplit
 
 import clickhouse_connect
@@ -122,15 +122,21 @@ class ChSync:
         finally:
             dst.close()
 
-    def mark(self, *, started: bool, status: str, detail: str = "") -> None:
+    def mark(self, *, started: bool, status: str, detail: str = "", interval: timedelta | None = None) -> None:
+        """interval (at the start of a run): stored as next_at = start + interval."""
         dst = connect(self.cfg.target_dsn, timeout_s=30)
         try:
             self.ensure_state(dst)
-            prev = dst.query(f"SELECT {_micros('started_at')} FROM {self.state_db}.runs FINAL WHERE engine = 'ch'"
-                             ).result_rows
-            started_at = _now() if started or not prev else _from_micros(prev[0][0])
-            dst.insert(self.cfg.target_prefix + STATE_DB + ".runs", [["ch", started_at, None if started else _now(), status, detail, _now()]],
-                       column_names=["engine", "started_at", "finished_at", "status", "detail", "updated"])
+            prev = dst.query(f"SELECT {_micros('started_at')}, {_micros('next_at')} FROM {self.state_db}.runs FINAL"
+                             " WHERE engine = 'ch'").result_rows
+            if started or not prev:
+                started_at = _now()
+                next_at = started_at + interval if interval else None
+            else:
+                started_at, next_at = _from_micros(prev[0][0]), _from_micros(prev[0][1])
+            dst.insert(self.cfg.target_prefix + STATE_DB + ".runs",
+                       [["ch", started_at, None if started else _now(), status, detail, next_at, _now()]],
+                       column_names=["engine", "started_at", "finished_at", "status", "detail", "next_at", "updated"])
         finally:
             dst.close()
 
@@ -246,15 +252,21 @@ class ChSync:
             engine String, started_at DateTime64(6, 'UTC'), finished_at Nullable(DateTime64(6, 'UTC')),
             status String, detail String, updated DateTime64(6, 'UTC'))
             ENGINE = ReplacingMergeTree(updated) ORDER BY engine""")
+        # read by the MCP servers to tell a caller how far a copy is and when the next run comes
+        dst.command(f"ALTER TABLE {self.state_db}.tables ADD COLUMN IF NOT EXISTS"
+                    " load_started_at Nullable(DateTime64(6, 'UTC'))")
+        dst.command(f"ALTER TABLE {self.state_db}.runs ADD COLUMN IF NOT EXISTS next_at Nullable(DateTime64(6, 'UTC'))")
 
     def _state(self, dst, t: ChTable) -> dict | None:
-        r = dst.query(f"SELECT mode, signature, wm, pending_hi, rows_synced, {_micros('last_ok_at')}"
+        r = dst.query(f"SELECT mode, signature, wm, pending_hi, rows_synced, {_micros('last_ok_at')},"
+                      f" {_micros('load_started_at')}"
                       f" FROM {self.state_db}.tables FINAL"
                       " WHERE name = {n:String}", parameters={"n": t.key}).result_rows
         if not r:
             return None
-        d = dict(zip(["mode", "signature", "wm", "pending_hi", "rows_synced", "last_ok_at"], r[0]))
+        d = dict(zip(["mode", "signature", "wm", "pending_hi", "rows_synced", "last_ok_at", "load_started_at"], r[0]))
         d["last_ok_at"] = _from_micros(d["last_ok_at"])
+        d["load_started_at"] = _from_micros(d["load_started_at"])
         return d
 
     def _record(self, dst, t: ChTable, *, status: str, detail: str = "", rows: int = 0, wm=..., pending=...,
@@ -269,9 +281,10 @@ class ChSync:
             prev.get("wm") if wm is ... else wm,
             prev.get("pending_hi") if pending is ... else pending,
             (prev.get("rows_synced") or 0) + rows, rows, status, detail,
-            _now(), _now() if ok else prev.get("last_ok_at"), t.total_rows, _now()]],
+            _now(), _now() if ok else prev.get("last_ok_at"), t.total_rows,
+            _now() if reset else prev.get("load_started_at"), _now()]],
             column_names=["name", "mode", "signature", "wm", "pending_hi", "rows_synced", "last_rows", "status",
-                          "detail", "last_run_at", "last_ok_at", "source_estimate", "updated"])
+                          "detail", "last_run_at", "last_ok_at", "source_estimate", "load_started_at", "updated"])
 
     # ── per table ────────────────────────────────────────────────────────────────────────────────────────
     def sync_table(self, src, dst, t: ChTable, throttle: Throttle) -> None:

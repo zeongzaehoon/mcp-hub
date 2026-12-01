@@ -77,3 +77,12 @@ def test_semicolon_inside_literal_is_fine():
 def test_schema_mode_not_supported():
     with pytest.raises(SqlRejected):
         admit("SELECT 1", TenantSpec(mode="schema", schema_name="x"), DEFAULT)
+
+
+def test_reports_real_tables_and_hides_the_sync_bookkeeping():
+    out = admit("WITH c AS (SELECT 1) SELECT * FROM c, events e JOIN pageviews p ON p.ts = e.ts", COL, DEFAULT)
+    assert out.tables == ("events", "pageviews")
+    assert admit("SELECT * FROM acme_ch.events", DB, DEFAULT).tables == ("events",)
+    for db in ("_prd_sync", "loc__prd_sync"):
+        with pytest.raises(SqlRejected, match="is not accessible"):
+            admit("SELECT * FROM tables", TenantSpec(mode="database", database=db), DEFAULT)

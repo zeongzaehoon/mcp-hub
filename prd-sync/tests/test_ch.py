@@ -213,3 +213,19 @@ def test_run_bookkeeping_returns_an_aware_start(ch_cfg):
     assert started.tzinfo is not None and (datetime.now(UTC) - started).total_seconds() < 60
     sync.mark(started=False, status="ok")
     assert sync.last_started() == started
+
+
+def test_next_run_is_recorded_for_readers(ch_cfg):
+    from datetime import timedelta
+
+    from prd_sync.ch import connect
+    sync = ChSync(ch_cfg(), FAST)
+    sync.mark(started=True, status="running", interval=timedelta(hours=4))
+    sync.mark(started=False, status="ok")
+    dst = connect(ch_cfg().target_dsn, timeout_s=30)
+    try:
+        started, nxt = dst.query("SELECT toUnixTimestamp64Micro(started_at), toUnixTimestamp64Micro(next_at)"
+                                 f" FROM {sync.state_db}.runs FINAL WHERE engine = 'ch'").result_rows[0]
+    finally:
+        dst.close()
+    assert nxt - started == 4 * 3600 * 1_000_000

@@ -18,6 +18,7 @@ import logging
 import socket
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from datetime import timedelta
 
 import psycopg
 from psycopg import sql
@@ -29,6 +30,7 @@ log = logging.getLogger("prd_sync")
 
 APP_NAME = "ftg-prd-sync"
 STATE_SCHEMA = "_prd_sync"
+READER = "mcp_reader"
 # a never-analyzed relation (no row estimate) this small on disk is cheap to read whole whatever it holds
 _UNKNOWN_SMALL_BYTES = 1 << 20
 # not date: with day granularity every busy day becomes one huge group of equal values
@@ -122,6 +124,28 @@ def ensure_state(dst: psycopg.Connection) -> None:
         source_estimate bigint)""")
     dst.execute(f"""CREATE TABLE IF NOT EXISTS {STATE_SCHEMA}.runs (
         engine text PRIMARY KEY, started_at timestamptz, finished_at timestamptz, status text, detail text)""")
+    # read by the MCP servers to tell a caller how far a copy is and when the next run comes
+    dst.execute(f"ALTER TABLE {STATE_SCHEMA}.tables ADD COLUMN IF NOT EXISTS load_started_at timestamptz")
+    dst.execute(f"ALTER TABLE {STATE_SCHEMA}.runs ADD COLUMN IF NOT EXISTS next_at timestamptz")
+    dst.commit()
+
+
+def ensure_reader(dst: psycopg.Connection, password: str) -> None:
+    """MCP_READER_PASSWORD: a read-only login for the MCP servers (docs/PRD_SYNC.md). SELECT on every copied
+    schema, existing and future (default privileges of the role prd-sync writes as), and on the state."""
+    exists = dst.execute("SELECT 1 FROM pg_roles WHERE rolname = %s", (READER,)).fetchone()
+    verb = "ALTER" if exists else "CREATE"
+    dst.execute(sql.SQL(verb + " ROLE {} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE PASSWORD {}").format(
+        sql.Identifier(READER), sql.Literal(password)))
+    dst.execute(sql.SQL("ALTER ROLE {} SET default_transaction_read_only = on").format(sql.Identifier(READER)))
+    db = dst.execute("SELECT current_database()").fetchone()[0]
+    dst.execute(sql.SQL("GRANT CONNECT ON DATABASE {} TO {}").format(sql.Identifier(db), sql.Identifier(READER)))
+    dst.execute(sql.SQL("ALTER DEFAULT PRIVILEGES GRANT USAGE ON SCHEMAS TO {}").format(sql.Identifier(READER)))
+    dst.execute(sql.SQL("ALTER DEFAULT PRIVILEGES GRANT SELECT ON TABLES TO {}").format(sql.Identifier(READER)))
+    for (schema,) in dst.execute("SELECT nspname FROM pg_namespace"
+                                 " WHERE nspname NOT LIKE 'pg\\_%' AND nspname <> 'information_schema'").fetchall():
+        dst.execute(sql.SQL("GRANT USAGE ON SCHEMA {0} TO {1}; GRANT SELECT ON ALL TABLES IN SCHEMA {0} TO {1}").format(
+            sql.Identifier(schema), sql.Identifier(READER)))
     dst.commit()
 
 
@@ -146,15 +170,18 @@ class PgSync:
             r = dst.execute(f"SELECT started_at FROM {STATE_SCHEMA}.runs WHERE engine = 'pg'").fetchone()
             return r[0] if r else None
 
-    def mark(self, *, started: bool, status: str, detail: str = "") -> None:
+    def mark(self, *, started: bool, status: str, detail: str = "", interval: timedelta | None = None) -> None:
+        """interval (at the start of a run): stored as next_at = start + interval."""
         with connect_target(self.cfg.target_dsn) as dst:
             ensure_state(dst)
-            dst.execute(f"""INSERT INTO {STATE_SCHEMA}.runs AS r (engine, started_at, finished_at, status, detail)
-                            VALUES ('pg', now(), NULL, %(st)s, %(d)s)
+            dst.execute(f"""INSERT INTO {STATE_SCHEMA}.runs AS r (engine, started_at, finished_at, status, detail, next_at)
+                            VALUES ('pg', now(), NULL, %(st)s, %(d)s, now() + %(i)s::interval)
                             ON CONFLICT (engine) DO UPDATE SET
                               started_at = CASE WHEN %(s)s THEN now() ELSE r.started_at END,
                               finished_at = CASE WHEN %(s)s THEN NULL ELSE now() END,
-                              status = %(st)s, detail = %(d)s""", {"s": started, "st": status, "d": detail})
+                              next_at = CASE WHEN %(s)s THEN now() + %(i)s::interval ELSE r.next_at END,
+                              status = %(st)s, detail = %(d)s""",
+                        {"s": started, "st": status, "d": detail, "i": interval})
             dst.commit()
 
     # ── run ──────────────────────────────────────────────────────────────────────────────────────────────
@@ -329,10 +356,10 @@ class PgSync:
         condition (an index being rebuilt, a timeout) never makes the next run drop and re-read the table."""
         dst.execute(f"""
             INSERT INTO {STATE_SCHEMA}.tables AS s (name, mode, signature, status, detail, last_run_at,
-                   last_ok_at, last_rows, rows_synced, last_reconcile_at, source_estimate)
+                   last_ok_at, last_rows, rows_synced, last_reconcile_at, source_estimate, load_started_at)
             VALUES (%(name)s, %(mode)s, %(sig)s, %(status)s::text, %(detail)s, now(),
                     CASE WHEN %(status)s::text = 'ok' THEN now() END, %(rows)s::bigint, coalesce(%(rows)s::bigint, 0),
-                    CASE WHEN %(reconciled)s::boolean THEN now() END, %(est)s::bigint)
+                    CASE WHEN %(reconciled)s::boolean THEN now() END, %(est)s::bigint, now())
             ON CONFLICT (name) DO UPDATE SET
                 mode = CASE WHEN %(keep)s::boolean THEN s.mode ELSE EXCLUDED.mode END,
                 signature = CASE WHEN %(keep)s::boolean THEN s.signature ELSE EXCLUDED.signature END,
@@ -340,6 +367,7 @@ class PgSync:
                 -- NULL until a fresh copy has completed once: readers must not trust a half-loaded table
                 last_ok_at = CASE WHEN %(status)s::text = 'ok' THEN now() WHEN %(reset)s::boolean THEN NULL
                                   ELSE s.last_ok_at END,
+                load_started_at = CASE WHEN %(reset)s::boolean THEN now() ELSE s.load_started_at END,
                 source_estimate = EXCLUDED.source_estimate,
                 last_rows = coalesce(%(rows)s::bigint, s.last_rows),
                 rows_synced = CASE WHEN %(reset)s::boolean THEN coalesce(%(rows)s::bigint, 0)

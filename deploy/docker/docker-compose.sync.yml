@@ -1,15 +1,16 @@
 # prd-sync overlay: production PostgreSQL / ClickHouse copied into local databases every SYNC_INTERVAL_HOURS
 # (docs/PRD_SYNC.md). `make sync-up` layers this on docker-compose.yml.
 #
-# The local copies hold production data: their own network (only the worker joins it), loopback-only host ports,
-# a generated password (env/secrets/replica.env, `make sync-init`) and external volumes, so `make down` (-v) never
-# wipes them - a wiped copy means a full re-read of production.
+# The local copies hold production data: their own network with the worker, loopback-only host ports, generated
+# passwords (env/secrets/replica.env, `make sync-init`) and external volumes, so `make down` (-v) never wipes them -
+# a wiped copy means a full re-read of production. mcp-postgres / mcp-clickhouse reach them as the read-only login
+# `mcp_reader` over `prd-sync-read` (internal, declared in docker-compose.yml), never over `prd-sync`.
 #   pg-replica 127.0.0.1:55433 · ch-replica 127.0.0.1:58124 (HTTP) / 59001 (native)
 
 services:
   pg-replica:
     image: postgres:16-alpine
-    networks: [prd-sync]
+    networks: [prd-sync, prd-sync-read]
     env_file:
       - ../../env/pg-replica.env
       - { path: ../../env/secrets/replica.env, required: true }
@@ -24,13 +25,15 @@ services:
 
   ch-replica:
     image: clickhouse/clickhouse-server:24.8
-    networks: [prd-sync]
+    networks: [prd-sync, prd-sync-read]
     env_file:
       - ../../env/ch-replica.env
       - { path: ../../env/secrets/replica.env, required: true }
     ports: ["127.0.0.1:58124:8123", "127.0.0.1:59001:9000"]
     ulimits: { nofile: { soft: 262144, hard: 262144 } }
-    volumes: [prd-sync-ch:/var/lib/clickhouse]
+    volumes:
+      - prd-sync-ch:/var/lib/clickhouse
+      - ./ch-replica.mcp-reader.xml:/etc/clickhouse-server/users.d/mcp-reader.xml:ro
     restart: unless-stopped
     healthcheck:
       test: ["CMD-SHELL", "wget -qO- http://localhost:8123/ping | grep -q Ok"]
@@ -42,8 +45,8 @@ services:
     build:
       context: ../..
       dockerfile: deploy/docker/Dockerfile.prd-sync
-    # not on mcp-cluster: nothing from the MCP stack shares a network with the copies, and `make down` (which removes
-    # that network) is not blocked by this container. The dev demo reaches the samples via host.docker.internal.
+    # not on mcp-cluster or prd-sync-read: nothing from the MCP stack reaches the worker, and `make down` (which
+    # removes those networks) is not blocked by it. The dev demo reaches the samples via host.docker.internal.
     networks: [prd-sync]
     env_file:
       - ../../env/prd-sync.env
@@ -60,6 +63,10 @@ networks:
   # not internal: the worker needs egress to production, and published (loopback) ports need a gateway
   prd-sync:
     name: prd-sync
+  # same network as docker-compose.yml's: the MCP servers <-> the copies, no egress. `make down` leaves it in place
+  # (and says "Resource is still in use") while the copies run
+  prd-sync-read:
+    internal: true
 
 volumes:
   prd-sync-pg:

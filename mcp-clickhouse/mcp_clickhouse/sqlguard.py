@@ -16,6 +16,7 @@ import sqlglot
 from sqlglot import exp
 
 from mcpcluster_common.model import TenantSpec
+from mcpcluster_common.syncstate import STATE
 
 SYSTEM_DBS = {"system", "information_schema"}
 FORBIDDEN_FUNCS = {
@@ -31,6 +32,8 @@ FORBIDDEN_PREFIXES = ("dictget", "dicthas", "dictgetordefault")
 @dataclass(frozen=True)
 class Admitted:
     sql: str
+    # real tables referenced (all in the tenant database); CTE names excluded
+    tables: tuple[str, ...] = ()
 
 
 class SqlRejected(ValueError):
@@ -88,7 +91,11 @@ def admit(sql: str, tenant: TenantSpec, default_db: str) -> Admitted:
     else:
         raise SqlRejected(f"tenant mode {tenant.mode} is not supported by mcp-clickhouse")
 
+    if allowed_db.endswith(STATE):
+        # prd-sync's bookkeeping next to a local copy of production: read by the server itself, never by caller SQL
+        raise SqlRejected(f"database {allowed_db} is not accessible")
     ctes = _cte_names(tree)
+    tables: list[str] = []
     for table in list(tree.find_all(exp.Table)):
         if not isinstance(table.this, exp.Identifier):
             raise SqlRejected("table functions are not allowed")
@@ -102,11 +109,12 @@ def admit(sql: str, tenant: TenantSpec, default_db: str) -> Admitted:
             raise SqlRejected(f"database {qual} is outside this tenant")
         if qual is None and table.name.lower() in ctes:
             continue  # CTE reference, not a real table
+        tables.append(table.name)
         if tenant.mode == "column":
             _wrap_with_tenant_filter(table, allowed_db, tenant.column, tenant.value)
         else:
             table.set("db", exp.to_identifier(allowed_db, quoted=True))
-    return Admitted(sql=tree.sql(dialect="clickhouse"))
+    return Admitted(sql=tree.sql(dialect="clickhouse"), tables=tuple(dict.fromkeys(tables)))
 
 
 def _wrap_with_tenant_filter(table: exp.Table, db: str, column: str, value: str) -> None:

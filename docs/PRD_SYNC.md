@@ -105,12 +105,12 @@ enum·도메인·확장 타입 컬럼은 로컬에 `text`로 들어옵니다.
 | ClickHouse incremental: 이미 지난 시각으로 나중에 넣은 행(백필), 수정·삭제 | 반영 안 됨. 필요하면 `make sync-rebuild` |
 | 큰 테이블에 인덱스된 커서 컬럼이 없음 | skipped. 운영 DB에 `CREATE INDEX CONCURRENTLY`(재시작 없음, DBA 판단) |
 | 통째 복사(최대 15초)가 진행 중일 때 운영에서 `ALTER TABLE` 마이그레이션 | 마이그레이션이 그 15초 동안 대기. 마이그레이션은 `lock_timeout`을 걸고 실행 권장 |
-| 동기화 도중 복제본 조회 | 적재 중(`make sync-status`가 `loading`)인 테이블은 일부만 있음. 증분 중인 테이블은 직전 회차 + 일부 신규 행 |
+| 동기화 도중 복제본 조회 | MCP는 적재 중인 테이블을 거부합니다(8절). DB에 직접 붙으면 적재 중(`make sync-status`가 `loading`)인 테이블은 일부만 있음. 증분 중인 테이블은 직전 회차 + 일부 신규 행 |
 
 ## 6. 보안
 - 복제본에는 **운영 데이터**가 들어옵니다. 개인정보 컬럼은 `*_EXCLUDE_COLUMNS`로 처음부터 가져오지 않고, FileVault를 켭니다.
-- 복제본과 워커는 전용 네트워크(`prd-sync`)에만 있고 MCP 스택과 네트워크를 공유하지 않습니다. 포트는 127.0.0.1 전용, 비밀번호는 `make sync-init`이 무작위로 만듭니다(다른 컨테이너가 `host.docker.internal`로 이 Mac의 포트에 닿을 수 있어 공개된 dev 비밀번호를 쓰지 않음). 워커가 운영 DB로 나가야 해서 이 네트워크는 외부 통신이 열려 있습니다.
-- 복제본은 MCP 바인딩에 연결하지 않습니다(LAN 모드에서 직원에게 평문 HTTP로 열림). 연결이 필요하면 적재 상태를 MCP 응답에 반영하는 작업(적재 중 테이블 거부 + 완료 예정 안내)을 먼저 합니다.
+- 워커는 복제본과 함께 전용 네트워크(`prd-sync`)에만 있습니다. 워커가 운영 DB로 나가야 해서 이 네트워크는 외부 통신이 열려 있습니다. MCP 서버(mcp-postgres·mcp-clickhouse)는 외부 통신이 없는 `prd-sync-read` 네트워크로 복제본에만 닿고 워커에는 닿지 않습니다. 포트는 127.0.0.1 전용, 비밀번호는 `make sync-init`이 무작위로 만듭니다(다른 컨테이너가 `host.docker.internal`로 이 Mac의 포트에 닿을 수 있어 공개된 dev 비밀번호를 쓰지 않음).
+- MCP는 읽기 전용 계정 `mcp_reader`로만 복제본에 붙습니다(8절). LAN 모드에서는 MCP가 직원에게 평문 HTTP로 열리므로, 복제본 서버의 접근 권한(ServerAccess)은 운영 데이터를 봐도 되는 사람에게만 줍니다.
 - 볼륨은 external이라 `make down`(-v)으로 지워지지 않습니다. 완전히 지우려면 `make sync-down && docker rm -f mcp-cluster-pg-replica-1 mcp-cluster-ch-replica-1 mcp-cluster-prd-sync-1 && docker volume rm prd-sync-pg prd-sync-ch` — 다음 적재는 운영 DB 전체를 다시 읽습니다.
 - 로그·상태에는 비밀번호와 행 값(오류 메시지 속 `Key (...)=(...)` 등)을 남기지 않습니다.
 - 이미지: 베이스 이미지 digest·uv 버전 고정(uv 0.13.4 미만 CA 권고 GHSA-hq85-5cpj-mr62 회피), RDS 인증서 묶음 체크섬 고정(AWS가 묶음을 바꾸면 빌드가 실패하므로 체크섬을 갱신), Python 의존성 버전 고정.
@@ -118,3 +118,26 @@ enum·도메인·확장 타입 컬럼은 로컬에 `text`로 들어옵니다.
 ## 7. 개발
 - `make test-sync`: 샘플 DB(pg-sample·clickhouse)를 원본으로 쓰는 테스트. 실제 복제본은 건드리지 않습니다.
 - 데모: `env/secrets/prd-sync.env`에 샘플 DB를 `host.docker.internal:55432`·`:58123`으로 넣고 `SYNC_INSECURE_HOSTS=host.docker.internal`을 주면 컨테이너 전체 경로를 돌려볼 수 있습니다.
+
+## 8. MCP에서 복제본 조회
+복제본을 MCP 서버로 등록하면 질의마다 `_prd_sync` 상태를 보고 답합니다(코드: `libs/common/mcpcluster_common/syncstate.py`, 각 서버의 `freshness.py`). 바인딩에 별도 설정은 없고, 연결한 DB에 `_prd_sync` 상태가 있으면 복제본으로 봅니다.
+
+| 질의가 참조하는 테이블 | 응답 |
+|---|---|
+| 적재 완료 | 그대로 실행하고 결과에 `sync.as_of`(테이블별 마지막 동기화 시각)와 `sync.next_refresh`를 붙임 |
+| 첫 적재·재적재 중 | `not ready:`로 거부. 진행률(받은 행 / 원본 추정 행)과, 이번 회차에서 적재 중이면 처리 속도로 계산한 예상 완료 시각, 아니면 다음 회차 시각을 알려 주고 그 뒤에 다시 물어보라고 안내 |
+| 동기화 대상에서 빠짐(load guard) | 거부("not copied from production") |
+| `blocked`(재적재 대기) | 이전 사본이 있으면 실행하고 경고를 붙임, 없으면 거부 |
+| 상태에 없는 테이블, 상태가 없는 일반 DB | 지금과 같이 동작 |
+
+- `list_tables`·`describe_table`은 거부하지 않고 테이블별 상태 한 줄(`complete, as of …` / `loading (42%: …)`)을 `sync`에 붙입니다.
+- `run_insert`·`run_update`·`run_delete`는 복제본에서 항상 거부합니다(다음 동기화가 덮어씀).
+- 상태 테이블은 있는데 읽을 수 없으면 거부합니다(fail-closed). 사용자 SQL로는 `_prd_sync`(PostgreSQL 스키마, ClickHouse `<접두어>_prd_sync` DB)를 읽을 수 없고, 응답에는 상태의 `detail`(오류 원문)을 넣지 않습니다.
+- ClickHouse column 모드(여러 회사가 한 테이블을 나눠 씀)에서는 행 수를 빼고 진행률(%)만 알려 줍니다. 테이블 전체 행 수는 다른 회사 데이터까지 포함하기 때문입니다.
+- 시각은 ISO 8601(UTC 오프셋 포함)입니다. 예상 완료 시각은 이번 회차의 처리 속도로만 계산하므로, 회차가 중간에 멈추면(부하 보호) 다음 회차로 넘어갑니다.
+
+등록 방법(콘솔 → 서버 추가, `make sync-up` 이후):
+- PostgreSQL: DSN `postgresql://mcp_reader:<MCP_READER_PASSWORD>@pg-replica:5432/prd`, 바인딩은 `database` 모드 `prd` 또는 `schema` 모드(원본 스키마 이름).
+- ClickHouse: DSN `http://mcp_reader:<MCP_READER_PASSWORD>@ch-replica:8123/<접두어+원본 DB>`, 바인딩은 `database` 모드(복제본 DB 이름).
+- 비밀번호는 `env/secrets/replica.env`의 `MCP_READER_PASSWORD`(`make sync-init`이 생성). PostgreSQL 계정은 워커가 시작할 때 만들고 기존·이후 스키마에 SELECT를 줍니다(`default_transaction_read_only=on`). ClickHouse 계정은 `deploy/docker/ch-replica.mcp-reader.xml`(`GRANT SELECT, SHOW ON *.*`)로 선언합니다.
+- 한 ClickHouse에 접두어가 다른 복제본이 여럿이면 DB 이름에 맞는 가장 긴 접두어의 상태를 씁니다.

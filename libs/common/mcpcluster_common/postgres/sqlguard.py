@@ -16,8 +16,10 @@ import sqlglot
 from sqlglot import exp
 
 from mcpcluster_common.model import TenantSpec
+from mcpcluster_common.syncstate import STATE
 
-SYSTEM_SCHEMAS = {"pg_catalog", "information_schema", "pg_toast"}
+# + prd-sync's bookkeeping in a local copy of production: read by the server itself, never by caller SQL
+SYSTEM_SCHEMAS = {"pg_catalog", "information_schema", "pg_toast", STATE}
 FORBIDDEN_FUNCS = {"set_config", "current_setting", "query_to_xml", "query_to_xmlschema", "query_to_xml_and_xmlschema", "copy", "xpath"}
 # whole families: server admin/introspection (pg_*), large objects (lo_*), cross-db (dblink*)
 FORBIDDEN_PREFIXES = ("pg_", "lo_", "dblink")
@@ -29,10 +31,17 @@ DDL_OR_ADMIN = (exp.Create, exp.Drop, exp.Alter, exp.Command, exp.Set, exp.Trans
 class Admitted:
     sql: str
     kind: str  # select|insert|update|delete
+    # real tables referenced, (schema or None for the connection's current schema, name); CTE names excluded
+    tables: tuple[tuple[str | None, str], ...] = ()
 
 
 class SqlRejected(ValueError):
     pass
+
+
+def _folded(ident: exp.Expression) -> str:
+    """The name PostgreSQL resolves: unquoted identifiers fold to lower case."""
+    return ident.name if isinstance(ident, exp.Identifier) and ident.quoted else ident.name.lower()
 
 
 def _statement_kind(tree: exp.Expression) -> str:
@@ -78,6 +87,8 @@ def admit(sql: str, expected_kind: str, tenant: TenantSpec) -> Admitted:
             raise SqlRejected(f"function {name}() is not allowed")
 
     schema = tenant.schema_name if tenant.mode == "schema" else None
+    ctes = {cte.alias_or_name for cte in tree.find_all(exp.CTE)}
+    tables: list[tuple[str | None, str]] = []
     for table in tree.find_all(exp.Table):
         db = table.args.get("db")
         catalog = table.args.get("catalog")
@@ -88,6 +99,8 @@ def admit(sql: str, expected_kind: str, tenant: TenantSpec) -> Admitted:
             raise SqlRejected(f"schema {qual} is not accessible")
         if schema is not None and qual is not None and qual != schema:
             raise SqlRejected(f"schema {qual} is outside this tenant")
+        if qual is not None or table.name not in ctes:
+            tables.append((_folded(db) if db is not None else schema, _folded(table.this)))
         if schema is not None and qual is None:
             table.set("db", exp.to_identifier(schema, quoted=True))  # pin explicitly; don't rely on search_path alone
-    return Admitted(sql=tree.sql(dialect="postgres"), kind=kind)
+    return Admitted(sql=tree.sql(dialect="postgres"), kind=kind, tables=tuple(dict.fromkeys(tables)))

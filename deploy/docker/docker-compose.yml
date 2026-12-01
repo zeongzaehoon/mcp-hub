@@ -138,7 +138,7 @@ services:
     environment:
       SERVER_TYPE: clickhouse
       PORT: "9002"
-    networks: [mcp-cluster, aws-local]
+    networks: [mcp-cluster, aws-local, prd-sync-read]
     depends_on:
       redis: { condition: service_healthy }
       clickhouse: { condition: service_healthy }
@@ -239,7 +239,7 @@ services:
     environment:
       SERVER_TYPE: postgres
       PORT: "9001"
-    networks: [mcp-cluster, aws-local]
+    networks: [mcp-cluster, aws-local, prd-sync-read]
     depends_on:
       redis: { condition: service_healthy }
       pg-sample: { condition: service_healthy }
@@ -265,3 +265,7 @@ networks:
     name: mcp-cluster
   aws-local:
     external: true   # created by ~/dev/aws-local (docker compose up -d there first)
+  # mcp-postgres / mcp-clickhouse -> the local copies of production (docker-compose.sync.yml, docs/PRD_SYNC.md);
+  # empty unless `make sync-up` ran
+  prd-sync-read:
+    internal: true

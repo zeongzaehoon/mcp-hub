@@ -9,6 +9,7 @@ from fastmcp import FastMCP
 from fastmcp.exceptions import ToolError
 
 from mcp_clickhouse import aggregate as agg
+from mcp_clickhouse import freshness
 from mcp_clickhouse.client import AGG_SETTINGS, MAX_ROWS, QUERY_SETTINGS, SETTINGS, database_for, registry
 from mcp_clickhouse.sqlguard import SqlRejected, admit
 from mcpcluster_common import TenantAuthMiddleware, current_tenant
@@ -74,7 +75,10 @@ async def list_tables() -> dict[str, Any]:
         q = "SELECT name, engine FROM system.tables WHERE database = {db:String} ORDER BY name"
         params = {"db": db}
     res = await client.query(q, parameters=params, settings=QUERY_SETTINGS)
-    return _out(res)
+    # column mode: tables are shared between tenants, so no row counts of them
+    sync = await freshness.describe(client, db, tuple(r[0] for r in res.result_rows), QUERY_SETTINGS,
+                                    counts=ctx.tenant.mode != "column")
+    return {**_out(res), **({"sync": sync} if sync is not None else {})}
 
 
 @mcp.tool
@@ -93,50 +97,53 @@ async def describe_table(table: str) -> dict[str, Any]:
     res = await client.query("SELECT name, type, default_expression, comment FROM system.columns WHERE database = {db:String} AND table = {t:String} ORDER BY position", parameters={"db": db, "t": name}, settings=QUERY_SETTINGS)
     if not res.result_rows:
         raise ToolError(f"table {db}.{name} not found in tenant scope")
-    return _out(res)
+    sync = await freshness.describe(client, db, (name,), QUERY_SETTINGS, counts=ctx.tenant.mode != "column")
+    return {**_out(res), **({"sync": sync} if sync is not None else {})}
 
 
-def _admit(sql: str) -> str:
+async def _admit(sql: str):
+    """(final SQL, client, sync note): guarded SQL on the tenant's client, refused while a referenced table of a
+    local production copy is still loading."""
     ctx = current_tenant()
+    db = database_for(ctx)
     try:
-        return admit(sql, ctx.tenant, database_for(ctx)).sql
+        adm = admit(sql, ctx.tenant, db)
     except SqlRejected as e:
         raise ToolError(f"rejected: {e}") from e
+    client = await registry.get(ctx)
+    sync = await freshness.check(client, db, adm.tables, QUERY_SETTINGS, counts=ctx.tenant.mode != "column")
+    return adm.sql, client, ({"sync": sync} if sync else {})
 
 
 async def _fetch_arrow(sql: str, settings: dict[str, Any]):
     """Rows come back as native Python values (same as run_select — Enum names, not codes; Decimal
     kept) and are converted to Arrow for DuckDB. ClickHouse's own Arrow output is not used: it
     changes value semantics for several types (Enum -> code, UUID -> bytes) and fails for others."""
-    ctx = current_tenant()
-    final_sql = _admit(sql)
-    client = await registry.get(ctx)
+    final_sql, client, sync = await _admit(sql)
     res = await client.query(final_sql, settings=settings)
-    return final_sql, pa.Table.from_pylist(arrow_rows_from_columns(res.column_names, res.result_rows))
+    return final_sql, pa.Table.from_pylist(arrow_rows_from_columns(res.column_names, res.result_rows)), sync
 
 
 @mcp.tool
 async def run_select(sql: str) -> dict[str, Any]:
     """Run a single SELECT within the tenant scope (read-only, row-limited)."""
-    ctx = current_tenant()
-    final_sql = _admit(sql)
-    client = await registry.get(ctx)
+    final_sql, client, sync = await _admit(sql)
     res = await client.query(final_sql, settings=QUERY_SETTINGS)
-    return {"sql": final_sql, **_out(res)}
+    return {"sql": final_sql, **_out(res), **sync}
 
 
 @mcp.tool
 async def aggregate(sql: str, group_by: list[str], metrics: dict[str, str], limit: int = 1000) -> dict[str, Any]:
     """Group/aggregate the rows of a tenant-scoped SELECT with DuckDB.
     metrics: {"total": "sum(value)", "n": "count(*)", "users": "count_distinct(user_id)"}"""
-    final_sql, table = await _fetch_arrow(sql, AGG_SETTINGS)
+    final_sql, table, sync = await _fetch_arrow(sql, AGG_SETTINGS)
     try:
         df = agg.run(table, group_by, metrics, limit=min(int(limit), MAX_ROWS))
     except agg.AggregateRejected as e:
         raise ToolError(f"rejected: {e}") from e
     except Exception as e:  # duckdb binder errors (unknown column etc.)
         raise ToolError(f"aggregation failed: {e}") from e
-    return {"sql": final_sql, "base_rows": table.num_rows, **_out_rows([{k: to_jsonable(v) for k, v in r.items()} for r in df.to_dicts()])}
+    return {"sql": final_sql, "base_rows": table.num_rows, **_out_rows([{k: to_jsonable(v) for k, v in r.items()} for r in df.to_dicts()]), **sync}
 
 
 async def _fetch_source(source: dict[str, Any], max_rows: int) -> tuple[list[dict[str, Any]], dict[str, Any]]:
@@ -144,12 +151,10 @@ async def _fetch_source(source: dict[str, Any], max_rows: int) -> tuple[list[dic
     sql = source.get("sql") if isinstance(source, dict) else None
     if not isinstance(sql, str) or not sql.strip():
         raise ToolError("rejected: source must be {\"sql\": \"SELECT ...\"}")
-    ctx = current_tenant()
-    final_sql = _admit(sql)
-    client = await registry.get(ctx)
+    final_sql, client, sync = await _admit(sql)
     res = await client.query(final_sql, settings={**QUERY_SETTINGS, "max_result_rows": max_rows + 1})
     rows = res.result_rows
-    return arrow_rows_from_columns(res.column_names, rows[:max_rows]), {"sql": final_sql, "source_truncated": len(rows) > max_rows}
+    return arrow_rows_from_columns(res.column_names, rows[:max_rows]), {"sql": final_sql, "source_truncated": len(rows) > max_rows, **sync}
 
 
 install_data_tools(mcp, _fetch_source, SETTINGS, source_doc='{"sql": "SELECT ..."} (tenant-scoped, read-only)')

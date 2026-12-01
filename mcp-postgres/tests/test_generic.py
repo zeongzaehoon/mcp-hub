@@ -184,3 +184,51 @@ async def test_per_company_database_role_via_binding_credentials(api, default_se
         await admin.execute(f"SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = '{role}'")
         await admin.execute(f"REVOKE ALL ON ALL TABLES IN SCHEMA acme FROM {role}; REVOKE USAGE ON SCHEMA acme FROM {role}; DROP ROLE IF EXISTS {role}")
         await admin.close()
+
+
+async def test_local_production_copy_refuses_loading_tables_and_writes(api, default_server):
+    """A database carrying prd-sync bookkeeping (docs/PRD_SYNC.md) is a local copy of production: complete tables
+    answer with their age, a table still loading is refused with its progress, writes and the bookkeeping itself
+    are refused. Any database name works (database mode)."""
+    import asyncpg
+
+    db = f"Copy-{uuid.uuid4().hex[:6]}"
+    admin = await asyncpg.connect(os.environ.get("E2E_PG_ADMIN_DSN", "postgresql://mcp:mcp-dev-password@localhost:55432/sample"))
+    await admin.execute(f'CREATE DATABASE "{db}"')
+    try:
+        c = await asyncpg.connect(os.environ.get("E2E_PG_ADMIN_DSN", "postgresql://mcp:mcp-dev-password@localhost:55432/sample").rsplit("/", 1)[0] + f"/{db}")
+        await c.execute("""
+            CREATE SCHEMA _prd_sync;
+            CREATE TABLE _prd_sync.tables (name text PRIMARY KEY, mode text, status text, detail text, rows_synced bigint,
+                last_run_at timestamptz, last_ok_at timestamptz, source_estimate bigint, load_started_at timestamptz);
+            CREATE TABLE _prd_sync.runs (engine text PRIMARY KEY, started_at timestamptz, finished_at timestamptz,
+                status text, detail text, next_at timestamptz);
+            CREATE TABLE public."Done Orders" (id int, amount numeric);
+            INSERT INTO public."Done Orders" VALUES (1, 2.5), (2, 4);
+            CREATE TABLE public.loading (id int);
+            INSERT INTO _prd_sync.runs VALUES ('pg', now() - interval '1 h', now() - interval '50 min', 'ok', '', now() + interval '3 h');
+            INSERT INTO _prd_sync.tables VALUES
+              ('public.Done Orders', 'incremental', 'ok', 'x', 2, now(), now() - interval '50 min', 2, now() - interval '2 d'),
+              ('public.loading', 'incremental', 'aborted', 'x', 10, now() - interval '50 min', NULL, 40, now() - interval '1 h');
+        """)
+        await c.close()
+        raw = _issue(api, default_server, {"mode": "database", "database": db},
+                     tools=("list_tables", "run_select", "run_insert", "transform"), perms=("read", "create"))
+
+        res = await _call(raw, "run_select", sql='select sum(amount) as total from "Done Orders"')
+        assert res["rows"] == [{"total": 6.5}] or res["rows"][0]["total"] in ("6.5", 6.5)
+        assert list(res["sync"]["as_of"]) == ["public.Done Orders"] and res["sync"]["next_refresh"]
+        with pytest.raises(ToolError, match=r"public.loading is still being copied from production \(25%.*next sync run"):
+            await _call(raw, "run_select", sql='select * from loading join "Done Orders" using (id)')
+        with pytest.raises(ToolError, match="still being copied"):
+            await _call(raw, "transform", source={"sql": "select * from loading"}, pipeline=[])
+        with pytest.raises(ToolError, match="read-only local copy of production"):
+            await _call(raw, "run_insert", sql='insert into "Done Orders" values (3, 1)')
+        with pytest.raises(ToolError, match="not accessible"):
+            await _call(raw, "run_select", sql="select * from _prd_sync.tables")
+        listed = await _call(raw, "list_tables")
+        assert {r["table_schema"] for r in listed["rows"]} == {"public"}
+        assert listed["sync"]["public.loading"].startswith("loading (25%")
+    finally:
+        await admin.execute(f'DROP DATABASE "{db}" WITH (FORCE)')
+        await admin.close()

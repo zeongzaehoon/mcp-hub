@@ -92,6 +92,8 @@ class PgConfig:
     full_copy_max_bytes: int = 64 << 20
     # host:port of a local tunnel (SSM / bastion) to the source; the DSN host stays the certificate name
     tunnel: str = ""
+    # MCP_READER_PASSWORD: read-only login `mcp_reader` for the MCP servers, kept in sync at worker start
+    reader_password: str = ""
 
 
 @dataclass(frozen=True)
@@ -189,6 +191,7 @@ def load() -> Config:
             reconcile_days=_int("PG_RECONCILE_DAYS", 7),
             full_copy_max_bytes=_int("PG_FULL_COPY_MAX_BYTES", 64 << 20),
             tunnel=_tunnel("PG_SOURCE_TUNNEL"),
+            reader_password=os.environ.get("MCP_READER_PASSWORD", ""),
         )
     ch = None
     if os.environ.get("CH_SOURCE_DSN", "").strip():

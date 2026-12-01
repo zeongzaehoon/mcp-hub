@@ -6,6 +6,7 @@ from typing import Any
 from fastmcp import FastMCP
 from fastmcp.exceptions import ToolError
 
+from mcp_postgres import freshness
 from mcp_postgres.pool import SETTINGS, registry
 from mcp_postgres.sqlguard import SqlRejected, admit
 from mcpcluster_common import TenantAuthMiddleware, current_tenant
@@ -13,6 +14,7 @@ from mcpcluster_common.postprocess import redact_rows
 from mcpcluster_common.monitor import start_background, stop_background
 from mcpcluster_common.datatools import TOOL_PERMISSIONS as DATA_TOOLS, install_data_tools
 from mcpcluster_common.serialize import arrow_rows_from_records, rows_from_records
+from mcpcluster_common.syncstate import STATE
 
 logging.basicConfig(level=logging.INFO)
 log = logging.getLogger("mcp-postgres")
@@ -28,6 +30,8 @@ TOOL_PERMISSIONS: dict[str, str] = {
     **DATA_TOOLS,  # transform (read) + export (export) — engine-agnostic, from mcpcluster_common
 }
 MAX_ROWS = int(os.environ.get("MAX_ROWS", "1000"))
+# never listed or described; STATE is prd-sync's bookkeeping in a local copy of production
+HIDDEN_SCHEMAS = ("pg_catalog", "information_schema", "pg_toast", STATE)
 
 
 @asynccontextmanager
@@ -54,7 +58,7 @@ def _scope_filter() -> tuple[str, list[Any]]:
     t = current_tenant().tenant
     if t.mode == "schema":
         return "table_schema = $1", [t.schema_name]
-    return "table_schema NOT IN ('pg_catalog', 'information_schema', 'pg_toast')", []
+    return "table_schema <> ALL($1::text[])", [list(HIDDEN_SCHEMAS)]
 
 
 @mcp.tool
@@ -65,7 +69,8 @@ async def list_tables() -> dict[str, Any]:
     where, params = _scope_filter()
     async with pool.acquire() as conn:
         rows = await conn.fetch(f"SELECT table_schema, table_name, table_type FROM information_schema.tables WHERE {where} ORDER BY 1, 2", *params)
-    return _rows(rows)
+        sync = await freshness.describe(pool, conn, tuple((r["table_schema"], r["table_name"]) for r in rows))
+    return {**_rows(rows), **({"sync": sync} if sync is not None else {})}
 
 
 @mcp.tool
@@ -80,7 +85,7 @@ async def describe_table(table: str) -> dict[str, Any]:
         schema = t.schema_name
     elif not schema:
         schema = "public"
-    if schema in ("pg_catalog", "information_schema", "pg_toast"):
+    if schema in HIDDEN_SCHEMAS:
         raise ToolError("system schemas are not accessible")
     pool = await registry.get(ctx)
     async with pool.acquire() as conn:
@@ -88,9 +93,10 @@ async def describe_table(table: str) -> dict[str, Any]:
             "SELECT column_name, data_type, is_nullable, column_default FROM information_schema.columns "
             "WHERE table_schema = $1 AND table_name = $2 ORDER BY ordinal_position", schema, name,
         )
+        sync = await freshness.describe(pool, conn, ((schema, name),)) if rows else None
     if not rows:
         raise ToolError(f"table {schema}.{name} not found in tenant scope")
-    return _rows(rows)
+    return {**_rows(rows), **({"sync": sync} if sync is not None else {})}
 
 
 async def _execute(sql: str, kind: str) -> dict[str, Any]:
@@ -101,10 +107,11 @@ async def _execute(sql: str, kind: str) -> dict[str, Any]:
         raise ToolError(f"rejected: {e}") from e
     pool = await registry.get(ctx)
     async with pool.acquire() as conn:
+        sync = await freshness.check(pool, conn, adm.tables, write=(kind != "select"))
         async with conn.transaction(readonly=(kind == "select")):
             if kind == "select":
                 rows = await conn.fetch(adm.sql)
-                return {"sql": adm.sql, **_rows(rows)}
+                return {"sql": adm.sql, **_rows(rows), **({"sync": sync} if sync else {})}
             status = await conn.execute(adm.sql)
     affected = int(status.split()[-1]) if status and status.split()[-1].isdigit() else None
     return {"sql": adm.sql, "status": status, "affected_rows": affected}
@@ -145,11 +152,14 @@ async def _fetch_source(source: dict[str, Any], max_rows: int) -> tuple[list[dic
     except SqlRejected as e:
         raise ToolError(f"rejected: {e}") from e
     pool = await registry.get(ctx)
-    async with pool.acquire() as conn, conn.transaction(readonly=True):
-        cur = await conn.cursor(adm.sql)
-        records = await cur.fetch(max_rows + 1)
+    async with pool.acquire() as conn:
+        sync = await freshness.check(pool, conn, adm.tables)
+        async with conn.transaction(readonly=True):
+            cur = await conn.cursor(adm.sql)
+            records = await cur.fetch(max_rows + 1)
     truncated = len(records) > max_rows
-    return arrow_rows_from_records(records[:max_rows]), {"sql": adm.sql, "source_truncated": truncated}
+    return arrow_rows_from_records(records[:max_rows]), {"sql": adm.sql, "source_truncated": truncated,
+                                                         **({"sync": sync} if sync else {})}
 
 
 install_data_tools(mcp, _fetch_source, SETTINGS, source_doc='{"sql": "SELECT ..."} (tenant-scoped, read-only)')

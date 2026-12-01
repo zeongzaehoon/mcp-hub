@@ -14,7 +14,7 @@ from datetime import UTC, datetime, timedelta
 
 from . import config
 from .ch import ChSync
-from .pg import PgSync
+from .pg import PgSync, connect_target, ensure_reader, ensure_state
 from .throttle import RunAborted, TableAborted, stop_event
 
 log = logging.getLogger("prd_sync")
@@ -30,8 +30,20 @@ def engines(cfg: config.Config) -> list[tuple[str, object]]:
     return out
 
 
-def run_engine(name: str, eng) -> str:
-    eng.mark(started=True, status="running")
+def prepare_reader(cfg: config.Config) -> None:
+    """The MCP servers' read-only PostgreSQL login (ClickHouse's is declared in ch-replica's users.d)."""
+    if not (cfg.pg and cfg.pg.reader_password):
+        return
+    try:
+        with connect_target(cfg.pg.target_dsn) as dst:
+            ensure_state(dst)
+            ensure_reader(dst, cfg.pg.reader_password)
+    except Exception as e:  # noqa: BLE001
+        log.warning("pg: cannot set up the MCP reader login: %s", config.redact(str(e))[:300])
+
+
+def run_engine(name: str, eng, interval: timedelta) -> str:
+    eng.mark(started=True, status="running", interval=interval)
     try:
         result = eng.run()
     except (RunAborted, TableAborted) as e:
@@ -71,8 +83,9 @@ def main(argv: list[str] | None = None) -> int:
         if not args.once:
             stop_event.wait()
         return 0
+    prepare_reader(cfg)
     if args.once:
-        results = [run_engine(n, e) for n, e in todo]
+        results = [run_engine(n, e, timedelta(hours=cfg.interval_hours)) for n, e in todo]
         return 0 if all(r.startswith(("ok", "skipped")) for r in results) else 1
 
     interval = timedelta(hours=cfg.interval_hours)
@@ -85,7 +98,7 @@ def main(argv: list[str] | None = None) -> int:
                 break
             try:
                 if forced or due(eng, interval):
-                    run_engine(name, eng)
+                    run_engine(name, eng, interval)
             except Exception as e:  # target unreachable etc.: try again next tick  # noqa: BLE001
                 log.warning("%s: %s", name, config.redact(str(e))[:300])
         force.wait(60)

@@ -282,3 +282,39 @@ def test_a_future_dated_row_does_not_freeze_the_position(src, dst, pg_cfg, order
     assert rows(dst, f"SELECT name FROM {orders} WHERE id = 1") == [("seen",)]
     cur = dst.execute("SELECT cursor_value FROM _prd_sync.tables WHERE name = %s", (orders,)).fetchone()[0]
     assert cur.startswith("2026-05-01")
+
+
+def test_load_start_and_next_run_are_recorded_for_readers(src, dst, pg_cfg, orders):
+    from datetime import timedelta
+    sync = PgSync(pg_cfg(), FAST)
+    sync.mark(started=True, status="running", interval=timedelta(hours=4))
+    sync.run()
+    sync.mark(started=False, status="ok")
+    started, nxt = dst.execute("SELECT started_at, next_at FROM _prd_sync.runs WHERE engine = 'pg'").fetchone()
+    assert nxt - started == timedelta(hours=4)
+    loaded = dst.execute("SELECT load_started_at FROM _prd_sync.tables WHERE name = %s", (orders,)).fetchone()[0]
+    assert loaded is not None
+    src.execute(f"UPDATE {orders} SET updated_at = now() WHERE id = 1")
+    sync.run()   # incremental: the load start stays
+    assert dst.execute("SELECT load_started_at FROM _prd_sync.tables WHERE name = %s", (orders,)).fetchone()[0] == loaded
+
+
+def test_mcp_reader_can_read_copies_and_state_but_not_write(src, dst, pg_cfg, orders, pg_target_dsn):
+    from prd_sync.pg import ensure_reader, ensure_state
+    PgSync(pg_cfg(), FAST).run()
+    ensure_state(dst)
+    ensure_reader(dst, "dummy-reader-pw")
+    host = pg_target_dsn.split("@", 1)[1]
+    with psycopg.connect(f"postgresql://mcp_reader:dummy-reader-pw@{host}", autocommit=True) as r:
+        assert r.execute(f"SELECT count(*) FROM {orders}").fetchone()[0] == 20
+        assert r.execute("SELECT count(*) FROM _prd_sync.tables").fetchone()[0] >= 1
+        with pytest.raises(psycopg.errors.ReadOnlySqlTransaction):
+            r.execute(f"DELETE FROM {orders}")
+    # a schema created later is readable too (default privileges)
+    dst.execute("CREATE SCHEMA later_schema")
+    dst.execute("CREATE TABLE later_schema.t (id int)")
+    try:
+        with psycopg.connect(f"postgresql://mcp_reader:dummy-reader-pw@{host}", autocommit=True) as r:
+            assert r.execute("SELECT count(*) FROM later_schema.t").fetchone()[0] == 0
+    finally:
+        dst.execute("DROP SCHEMA later_schema CASCADE")

@@ -335,6 +335,13 @@ table. `list_tables` only shows tables that carry the tenant column; tables with
 `max_result_rows`, `max_execution_time`, `allow_ddl=0`. `aggregate` pulls the tenant-scoped rows as Arrow
 and groups them in DuckDB with a whitelisted metric grammar (`sum(col)`, `count(*)`, `count_distinct(col)`, …).
 
+### Local copies of production (prd-sync, `libs/common/mcpcluster_common/syncstate.py`)
+Both SQL guards also return the real tables a statement references and hide prd-sync's bookkeeping
+(`_prd_sync` schema / `<prefix>_prd_sync` database). When the connected database carries that bookkeeping,
+mcp-postgres and mcp-clickhouse (`freshness.py`) refuse reads of tables whose copy is still loading (progress +
+expected completion or next run, "ask again after"), annotate complete ones with `sync.as_of`, refuse all
+writes, and fail closed when the bookkeeping exists but cannot be read. Details: docs/PRD_SYNC.md §8.
+
 ### mcp-mongo guard (`mcp-mongo/mcp_mongo/guard.py`)
 Isolation is the connection: every op runs on `client[tenant.database]` and find/aggregate cannot read other
 databases. The guard blocks what could escape or execute code: `$where`, `$function`, `$accumulator`
